@@ -7,7 +7,12 @@ import {
 import type { Nullable, Options, UrlKeys } from './defs'
 import { compareQuery } from './lib/compare'
 import { debug } from './lib/debug'
-import { parseWithCache } from './lib/parse-cache'
+import {
+  cacheParsedValue,
+  getParseCacheVersion,
+  parseWithCache,
+  retainParseCache
+} from './lib/parse-cache'
 import { debounceController } from './lib/queues/debounce'
 import { defaultRateLimit } from './lib/queues/rate-limiting'
 import {
@@ -41,6 +46,7 @@ export type Values<T extends UseQueryStatesKeysMap> = {
     : ReturnType<T[K]['parse']> | null
 }
 type NullableValues<T extends UseQueryStatesKeysMap> = Nullable<Values<T>>
+type RawValue = [query: Query | null, cacheVersion: number]
 
 type UpdaterFn<T extends UseQueryStatesKeysMap> = (
   old: Values<T>
@@ -66,8 +72,17 @@ const omitDefaultValue = (key: string, value: unknown) =>
 
 // Hoisted for referential stability: subscriptions only churn when the
 // watched keys change, not on every render.
-const subscribeToOverlay = (key: string, callback: () => void): (() => void) =>
-  debounceController.throttleQueue.sync.on(key, callback)
+const subscribeToOverlay = (
+  key: string,
+  callback: () => void
+): (() => void) => {
+  retainParseCache(key, 1)
+  const unsubscribe = debounceController.throttleQueue.sync.on(key, callback)
+  return () => {
+    retainParseCache(key, -1)
+    unsubscribe()
+  }
+}
 
 /**
  * Synchronise multiple query string arguments to React state in Next.js
@@ -134,11 +149,11 @@ export function useQueryStates<KeyMap extends UseQueryStatesKeysMap>(
   )
   const adapter = useAdapter(urlKeyList)
   const initialSearchParams = adapter.searchParams
-  const queryRef = useRef<Record<string, Query | null>>({})
+  const queryRef = useRef<Record<string, RawValue>>({})
   // Tracks the URL source (committed search params + pending updates overlay)
   // the internal state was last reconciled against during render.
   // See the reconciliation block below.
-  const lastSyncRef = useRef<Record<string, Query | null> | null>(null)
+  const lastSyncRef = useRef<Record<string, RawValue> | null>(null)
   // The pathname this hook last reconciled against from a committed render
   // (set by the effect backstop below). The render-time reconcile is skipped when
   // the current pathname no longer matches it: that means the component is
@@ -162,30 +177,32 @@ export function useQueryStates<KeyMap extends UseQueryStatesKeysMap>(
       ),
     [resolvedUrlKeys]
   )
-  // The raw optimistic value for a url key: the global pending updates overlay
-  // (throttle & debounce queues) merged over the adapter's committed search
-  // params. Reading the committed value live in the snapshot (rather than from
-  // state synced by an effect) keeps the value fresh even on the first render
-  // after an `<Activity>` subtree is revealed: its effects — and thus the
-  // overlay subscription — were detached while hidden and missed updates (#1444).
+  // The raw optimistic value and parse-cache version for a url key. The query
+  // comes from the global pending updates overlay (throttle & debounce queues),
+  // falling back to the adapter's committed search params. Reading the committed
+  // value live in the snapshot (rather than from state synced by an effect) keeps
+  // it fresh even on the first render after an `<Activity>` subtree is revealed:
+  // its effects — and thus the overlay subscription — were detached while hidden
+  // and missed updates (#1444). The cache version makes a same-query write with
+  // a new value identity observable to sibling hooks.
   const getRawValue = useCallback(
-    (urlKey: string): Query | null => {
+    (urlKey: string): RawValue => {
       const queued = debounceController.getQueuedQuery(urlKey)
-      if (queued !== undefined) {
-        return queued
-      }
-      return getOwn(isMultiUrlKey, urlKey)
-        ? initialSearchParams.getAll(urlKey)
-        : initialSearchParams.get(urlKey)
+      const query =
+        queued !== undefined
+          ? queued
+          : getOwn(isMultiUrlKey, urlKey)
+            ? initialSearchParams.getAll(urlKey)
+            : initialSearchParams.get(urlKey)
+      return [query, getParseCacheVersion(urlKey)]
     },
     [initialSearchParams, isMultiUrlKey]
   )
-  // Referentially stable while the raw values of the watched keys are
-  // unchanged, so identity comparison detects any URL source change,
-  // committed or overlay. Internal (optimistic) updates also change this
-  // identity, but the resulting reconcile is a no-op: the setter records the
-  // query in queryRef before the notification renders, so parseMap
-  // cache-hits and nothing is reverted.
+  // Referentially stable while the raw queries and cache versions of the watched
+  // keys are unchanged, so identity comparison detects URL source changes and
+  // same-query identity publications. Internal (optimistic) updates also change
+  // this identity, but the writer records the tuple in queryRef before the
+  // notification renders, so it cache-hits and keeps the exact written value.
   const rawValues = useSyncExternalStores(
     urlKeyList,
     subscribeToOverlay,
@@ -244,8 +261,10 @@ export function useQueryStates<KeyMap extends UseQueryStatesKeysMap>(
       queryRef.current = Object.fromEntries(
         Object.entries(resolvedUrlKeys).map(([key, urlKey]) => [
           urlKey,
-          getOwn(rawValues, urlKey) ??
-            (getOwn(keyMap, key)?.type === 'multi' ? [] : null)
+          getOwn(rawValues, urlKey) ?? [
+            getOwn(keyMap, key)?.type === 'multi' ? [] : null,
+            0
+          ]
         ])
       )
     }
@@ -315,10 +334,19 @@ export function useQueryStates<KeyMap extends UseQueryStatesKeysMap>(
           value === null ? null : (parser.serialize ?? String)(value)
         // Optimistic local adoption: the writer keeps the exact value
         // identity it was given (===), unless clearOnDefault rewrote it to
-        // the parser's defaultValue above. Other hooks watching this key
-        // re-render via the overlay notification (from the queue pushes
-        // below) and re-parse the raw query with their own parser.
+        // the parser's defaultValue above. Seed the parse cache before the
+        // overlay notification so hooks using the same parser adopt that
+        // identity; hooks using another parser still re-parse the raw query.
         const nextValue = value ?? parser.defaultValue ?? null
+        if (query !== null && value !== null) {
+          cacheParsedValue(
+            urlKey,
+            parser.parse,
+            query as string & Array<string>,
+            value
+          )
+        }
+        queryRef.current[urlKey] = [query, getParseCacheVersion(urlKey)]
         setInternalState(currentState => {
           const currentValue =
             currentState[stateKey] ?? parser.defaultValue ?? null
@@ -341,7 +369,6 @@ export function useQueryStates<KeyMap extends UseQueryStatesKeysMap>(
             ...stateRef.current,
             [stateKey as keyof KeyMap]: nextValue
           }
-          queryRef.current[urlKey] = query
           debug(
             3,
             hookId,
@@ -443,8 +470,8 @@ export function useQueryStates<KeyMap extends UseQueryStatesKeysMap>(
 function parseMap<KeyMap extends UseQueryStatesKeysMap>(
   keyMap: KeyMap,
   resolvedUrlKeys: Record<string, string>,
-  rawValues: Record<string, Query | null>,
-  cachedQuery?: Record<string, Query | null>,
+  rawValues: Record<string, RawValue>,
+  cachedRawValues?: Record<string, RawValue>,
   cachedState?: NullableValues<KeyMap>
 ): {
   state: NullableValues<KeyMap>
@@ -454,12 +481,15 @@ function parseMap<KeyMap extends UseQueryStatesKeysMap>(
   const state = Object.entries(keyMap).reduce((out, [stateKey, parser]) => {
     const urlKey = getOwn(resolvedUrlKeys, stateKey)!
     const fallbackValue = parser.type === 'multi' ? [] : null
-    const query = getOwn(rawValues, urlKey) ?? fallbackValue
+    const rawValue = getOwn(rawValues, urlKey) ?? [fallbackValue, 0]
+    const query = rawValue[0] ?? fallbackValue
+    const cachedRawValue = cachedRawValues && getOwn(cachedRawValues, urlKey)
     const cachedStateValue = cachedState && getOwn(cachedState, stateKey)
     if (
-      cachedQuery &&
+      cachedRawValue &&
       cachedStateValue !== undefined &&
-      compareQuery(getOwn(cachedQuery, urlKey) ?? fallbackValue, query)
+      cachedRawValue[1] === rawValue[1] &&
+      compareQuery(cachedRawValue[0] ?? fallbackValue, query)
     ) {
       // Cache hit
       out[stateKey as keyof KeyMap] = cachedStateValue
@@ -473,8 +503,8 @@ function parseMap<KeyMap extends UseQueryStatesKeysMap>(
         parseWithCache(urlKey, parser.parse, query as string & Array<string>)
 
     out[stateKey as keyof KeyMap] = value ?? null
-    if (cachedQuery) {
-      cachedQuery[urlKey] = query
+    if (cachedRawValues) {
+      cachedRawValues[urlKey] = rawValue
     }
     return out
   }, {} as NullableValues<KeyMap>)
