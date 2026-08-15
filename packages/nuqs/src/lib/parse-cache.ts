@@ -16,35 +16,31 @@ type ParseCacheEntry = [
 ]
 
 type ParseCacheBucket = {
-  entry?: ParseCacheEntry
-  // Changes only when a write publishes a new value identity. Overlay
-  // snapshots include this so same-query writes still notify sibling hooks.
-  version: number
-  retained: number
+  // Cache entry for the parser, query, value, and optional error.
+  e?: ParseCacheEntry
+  // Publication version for same-query writes with a new value identity.
+  v?: number
+  // Number of consumers that retain this URL key in the cache.
+  r: number
 }
 
 // One entry per URL key: parsing the same raw query with the same parser yields
 // one referentially stable value shared by all consumers of that key.
 const parseCache = new Map<string, ParseCacheBucket>()
 
-// Bounds inactive high-cardinality keys (e.g. `?row_<id>=`) across long-lived
-// sessions. Active subscriptions are retained, so the cache can exceed this
-// only when more than this many keys are simultaneously watched.
-const maxParseCacheSize = 1000
-
 function getParseCacheBucket(urlKey: string): ParseCacheBucket {
   let bucket = parseCache.get(urlKey)
   if (!bucket) {
-    if (parseCache.size >= maxParseCacheSize) {
+    if (parseCache.size >= 1e3) {
       for (const [key, candidate] of parseCache) {
-        if (!candidate.retained) {
+        if (!candidate.r) {
           parseCache.delete(key)
           break
         }
       }
     }
-    bucket = { version: 0, retained: 0 }
-    parseCache.set(urlKey, bucket)
+    // Assign the new bucket while `set` stores the same value to save bytes.
+    parseCache.set(urlKey, (bucket = { r: 0 }))
   }
   return bucket
 }
@@ -52,55 +48,44 @@ function getParseCacheBucket(urlKey: string): ParseCacheBucket {
 // The testing adapter clears the cache alongside the update queues,
 // to isolate tests from each other.
 export function clearParseCache(): void {
-  for (const bucket of parseCache.values()) {
-    bucket.entry = undefined
-  }
+  parseCache.forEach(bucket => (bucket.e = undefined))
 }
 
 export function retainParseCache(urlKey: string, delta: 1 | -1): void {
   const bucket = getParseCacheBucket(urlKey)
-  bucket.retained += delta
-  if (!bucket.retained && parseCache.size > maxParseCacheSize) {
+  if (!(bucket.r += delta) && parseCache.size > 1e3) {
     parseCache.delete(urlKey)
   }
 }
 
-export function cacheParsedValue<T>(
-  urlKey: string,
-  parse: (query: string & Array<string>) => T | null,
-  query: string & Array<string>,
-  value: T
-): void {
-  if (typeof window !== 'undefined') {
-    const cached = parseCache.get(urlKey)?.entry
-    if (
-      cached &&
-      cached[0] === parse &&
-      compareQuery(cached[1], query) &&
-      Object.is(cached[2], value)
-    ) {
-      return
-    }
-    const bucket = getParseCacheBucket(urlKey)
-    bucket.entry = [parse, query, value]
-    bucket.version++
-  }
-}
-
-export function getParseCacheVersion(urlKey: string): number {
-  return parseCache.get(urlKey)?.version ?? 0
+export function getParseCacheVersion(urlKey: string): number | undefined {
+  return parseCache.get(urlKey)?.v
 }
 
 export function parseWithCache<T>(
   urlKey: string,
   parse: (query: string & Array<string>) => T | null,
-  query: string & Array<string>
+  query: string & Array<string>,
+  value?: T
 ): T | null {
   if (typeof window === 'undefined') {
     // A module-scoped cache on the server would be shared across requests.
     return safeParse(parse, query, urlKey)
   }
-  const cached = parseCache.get(urlKey)?.entry
+  const cached = parseCache.get(urlKey)?.e
+  if (value !== undefined) {
+    if (
+      cached?.[0] === parse &&
+      compareQuery(cached[1], query) &&
+      Object.is(cached[2], value)
+    ) {
+      return value
+    }
+    const bucket = getParseCacheBucket(urlKey)
+    bucket.e = [parse, query, value]
+    bucket.v = (bucket.v ?? -1) + 1
+    return value
+  }
   if (cached?.[0] === parse && compareQuery(cached[1], query)) {
     if (cached[3] !== undefined) {
       warn(25, query, cached[3], urlKey)
@@ -114,6 +99,6 @@ export function parseWithCache<T>(
     warn(25, query, error, urlKey)
     entry[3] = error
   }
-  getParseCacheBucket(urlKey).entry = entry
+  getParseCacheBucket(urlKey).e = entry
   return entry[2] as T | null
 }
