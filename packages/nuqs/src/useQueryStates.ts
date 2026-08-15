@@ -148,19 +148,25 @@ export function useQueryStates<KeyMap extends UseQueryStatesKeysMap>(
   )
   const adapter = useAdapter(urlKeyList)
   const initialSearchParams = adapter.searchParams
-  // The pathname this hook last reconciled against from a committed render
-  // (set by the effect backstop below). The render-time reconcile is skipped when
-  // the current pathname no longer matches it: that means the component is
-  // rendering through a navigation transition for a different route (an outgoing
-  // or incoming page kept alive by the router, e.g. under cacheComponents),
-  // where adopting the in-flight URL would corrupt speculative renders (#1293).
-  // Both sides of the comparison use the adapter's pathname when provided
-  // (`usePathname()` in Next.js), which tracks the destination route from the
-  // start of a transition; the live `location.pathname` lags until the browser
-  // URL commits, which would misjudge a same-route reveal as a cross-route
-  // render and skip the reconcile (#1273). A genuine `<Activity>` reveal keeps
-  // the same pathname, so it still reconciles.
+  // The pathname this hook last reconciled against from a committed render,
+  // and whether React has since detached its passive effects (both maintained
+  // by the effect backstop below). Effects are detached while a subtree is
+  // hidden under `<Activity>` — the router's back/forward cache under
+  // cacheComponents keeps outgoing pages mounted that way — and re-attached
+  // after the reveal commit. A render that is detached and on another pathname
+  // than the last committed one is a hidden route-local subtree rendering
+  // against the other route's URL: adopting it there leaks that route's values
+  // into a tree that never paints but keeps the state for its reveal (#1293).
+  // Every other render adopts: an attached hook crossing routes (a shared
+  // layout, whose transition render does commit and must show the destination
+  // search), and detached reveals on the committed pathname (#1273, #1444).
+  // Both sides of the pathname comparison use the adapter's pathname when
+  // provided (`usePathname()` in Next.js), which tracks the destination route
+  // from the start of a transition; the live `location.pathname` lags until the
+  // browser URL commits, which would misjudge a same-route reveal as a
+  // cross-route render and skip the reconcile (#1273).
   const committedPathnameRef = useRef<string | null>(null)
+  const detachedRef = useRef(false)
   const isMultiUrlKey = useMemo(
     () =>
       Object.fromEntries(
@@ -214,25 +220,21 @@ export function useQueryStates<KeyMap extends UseQueryStatesKeysMap>(
 
   // Adopts the current URL value into the internal state when it has changed.
   // Used both during render (below) and from the effect backstop further down.
-  const reconcile = (updateRefs = true) => {
+  const reconcile = () => {
     let [state, hasChanged] = parseMap(
       stableKeyMap,
       resolvedUrlKeys,
       rawValues,
       lastSyncRef.current,
-      updateRefs ? stateRef.current : internalState
+      stateRef.current
     )
     hasChanged ||= stableKeyMap !== cachedKeyMap
     if (hasChanged) {
       debug(1, hookId, stateKeys, state)
-      if (updateRefs) {
-        stateRef.current = state
-      }
+      stateRef.current = state
       setInternalState(state)
     }
-    if (updateRefs) {
-      lastSyncRef.current = rawValues
-    }
+    lastSyncRef.current = rawValues
     return hasChanged
   }
   // Reconcile during render, both on key-set changes (initialisation) and when
@@ -242,19 +244,18 @@ export function useQueryStates<KeyMap extends UseQueryStatesKeysMap>(
   // the value captured while hidden (#1444). Gating on the `rawValues` identity
   // means we only adopt the URL when its source actually changed.
   //
-  // During a route transition, reconcile the renderer-owned state so a committed
-  // outgoing render cannot expose the destination's stale value (#1273), but do
-  // not publish speculative work to the recovery refs: React can still discard
-  // that render, and the refs must remain on the committed route (#1293).
+  // Detached cross-route renders (see `committedPathnameRef`) are the one
+  // exception: they neither adopt nor recover, and keep the state of the route
+  // they were last committed on until their reveal.
 
-  // `committedPathnameRef` is only ever assigned from the client,
-  // so a null value covers both SSR and the first client render.
-  const onCommittedPathname =
-    committedPathnameRef.current === null ||
-    committedPathnameRef.current === (adapter.pathname ?? location.pathname)
+  // `detachedRef` only ever becomes true from a client effect cleanup, so its
+  // initial value covers SSR, the first client render, and any render before
+  // the first commit; `committedPathnameRef` is always set once it is true.
   if (
-    (lastSyncRef.current === rawValues || !reconcile(onCommittedPathname)) &&
-    onCommittedPathname &&
+    (!detachedRef.current ||
+      committedPathnameRef.current ===
+        (adapter.pathname ?? location.pathname)) &&
+    (lastSyncRef.current === rawValues || !reconcile()) &&
     internalState !== stateRef.current
   ) {
     // Recover a render-phase state update lost with an abandoned render or a
@@ -265,16 +266,22 @@ export function useQueryStates<KeyMap extends UseQueryStatesKeysMap>(
   // Backstop for the render-time reconciliation above: covers external changes
   // landing in renders React discards before commit (e.g. interrupted
   // transitions). Shares the `rawValues` dependency, so they can't drift.
-  // Also records the pathname of this committed reconciliation, which
-  // gates the render-time branch above (effects don't run while detached, so
-  // this freezes at the pathname the hook was last attached on).
+  // Also records the pathname of this committed render, which gates the
+  // render-time branch above (effects don't run while detached, so this
+  // freezes at the pathname the hook was last attached on), and tracks
+  // detachment: the cleanup runs when React detaches the effect (hide or
+  // unmount), and every run of the effect body marks the hook attached again.
   // `adapter.pathname` is a dependency too: a same-search cross-route navigation
   // leaves `rawValues` unchanged, so without it the recorded pathname
   // would stay frozen on the previous route and wrongly gate off the next
   // render-time reconcile there (a stale frame until the next URL change, #1273).
   useEffect(() => {
+    detachedRef.current = false
     committedPathnameRef.current = adapter.pathname ?? location.pathname
     reconcile()
+    return () => {
+      detachedRef.current = true
+    }
   }, [rawValues, adapter.pathname])
 
   const update = useCallback<SetValues<KeyMap>>(
