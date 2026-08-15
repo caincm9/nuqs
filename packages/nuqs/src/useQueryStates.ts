@@ -207,26 +207,31 @@ export function useQueryStates<KeyMap extends UseQueryStatesKeysMap>(
   // the source used by the state initializer, so mount does not reconcile twice.
   const lastSyncRef = useRef(rawValues)
   const [internalState, setInternalState] = useState<V>(
-    () => parseMap(keyMap, resolvedUrlKeys, rawValues).state
+    () => parseMap(keyMap, resolvedUrlKeys, rawValues)[0]
   )
 
   const stateRef = useRef(internalState)
 
   // Adopts the current URL value into the internal state when it has changed.
   // Used both during render (below) and from the effect backstop further down.
-  const reconcile = (cachedRawValues = lastSyncRef.current) => {
-    let { state, hasChanged } = parseMap(
+  const reconcile = (updateRefs = true) => {
+    let [state, hasChanged] = parseMap(
       stableKeyMap,
       resolvedUrlKeys,
       rawValues,
-      cachedRawValues,
-      stateRef.current
+      lastSyncRef.current,
+      updateRefs ? stateRef.current : internalState
     )
     hasChanged ||= stableKeyMap !== cachedKeyMap
     if (hasChanged) {
       debug(1, hookId, stateKeys, state)
-      stateRef.current = state
+      if (updateRefs) {
+        stateRef.current = state
+      }
       setInternalState(state)
+    }
+    if (updateRefs) {
+      lastSyncRef.current = rawValues
     }
     return hasChanged
   }
@@ -237,25 +242,18 @@ export function useQueryStates<KeyMap extends UseQueryStatesKeysMap>(
   // the value captured while hidden (#1444). Gating on the `rawValues` identity
   // means we only adopt the URL when its source actually changed.
   //
-  // The URL-change branch is further gated to renders happening on the pathname
-  // the hook last committed against: during a route transition the router can
-  // render an outgoing/incoming page against the other route's in-flight URL,
-  // and adopting it there produces cross-page renders React discards (#1293).
+  // During a route transition, reconcile the renderer-owned state so a committed
+  // outgoing render cannot expose the destination's stale value (#1273), but do
+  // not publish speculative work to the recovery refs: React can still discard
+  // that render, and the refs must remain on the committed route (#1293).
 
   // `committedPathnameRef` is only ever assigned from the client,
   // so a null value covers both SSR and the first client render.
   const onCommittedPathname =
     committedPathnameRef.current === null ||
     committedPathnameRef.current === (adapter.pathname ?? location.pathname)
-  let didReconcileState = false
-  if (onCommittedPathname && lastSyncRef.current !== rawValues) {
-    didReconcileState = reconcile()
-    lastSyncRef.current = rawValues
-  }
-  // A key-set change initializes from the current URL source; `stateRef` may
-  // still describe the previous key map and must not be restored.
   if (
-    !didReconcileState &&
+    (lastSyncRef.current === rawValues || !reconcile(onCommittedPathname)) &&
     onCommittedPathname &&
     internalState !== stateRef.current
   ) {
@@ -449,16 +447,14 @@ export function useQueryStates<KeyMap extends UseQueryStatesKeysMap>(
 
 // --
 
+// The tuple keeps the change flag without adding object property names to the bundle.
 function parseMap<KeyMap extends UseQueryStatesKeysMap>(
   keyMap: KeyMap,
   resolvedUrlKeys: Record<string, string>,
   rawValues: Record<string, RawValue>,
   cachedRawValues?: Record<string, RawValue> | null,
   cachedState?: NullableValues<KeyMap>
-): {
-  state: NullableValues<KeyMap>
-  hasChanged: boolean
-} {
+): readonly [NullableValues<KeyMap>, boolean] {
   let hasChanged = false
   const state = {} as NullableValues<KeyMap>
   for (const [stateKey, parser] of Object.entries(keyMap)) {
@@ -478,16 +474,18 @@ function parseMap<KeyMap extends UseQueryStatesKeysMap>(
       state[stateKey as keyof KeyMap] = cachedStateValue
       continue
     }
-    hasChanged = true
-
     const value = isAbsentFromUrl(query)
       ? null
       : // we have properly narrowed `query` here, but TS doesn't keep track of that
         parseWithCache(urlKey, parser.parse, query as string & Array<string>)
 
-    state[stateKey as keyof KeyMap] = value ?? null
+    hasChanged =
+      !Object.is(
+        cachedStateValue,
+        (state[stateKey as keyof KeyMap] = value ?? null)
+      ) || hasChanged
   }
-  return { state, hasChanged }
+  return [state, hasChanged] as const
 }
 
 function applyDefaultValues<KeyMap extends UseQueryStatesKeysMap>(
