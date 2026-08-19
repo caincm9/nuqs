@@ -231,6 +231,10 @@ export function useQueryStates<KeyMap extends UseQueryStatesKeysMap>(
   ) {
     // Recover a render-phase state update lost with an abandoned render or a
     // concurrent rebase whose URL source is already reflected in the cache.
+    // This keeps a stale value from re-committing when an urgent update
+    // rebases over a pending transition (#1506), but it is best-effort only:
+    // fired during render, it is lost again whenever this render is itself
+    // discarded. The effect below is the reliable fallback.
     setInternalState(stateRef.current)
   }
 
@@ -248,6 +252,23 @@ export function useQueryStates<KeyMap extends UseQueryStatesKeysMap>(
     committedPathnameRef.current = adapter.pathname ?? location.pathname
     reconcile()
   }, [searchParamsSyncKey, adapter.pathname])
+
+  // Reliable arm of the render-phase recovery above: on every healthy
+  // committed path, `internalState` and `stateRef.current` are assigned the
+  // same object, so an identity mismatch after a commit means a state update
+  // went missing (#1501). The render-phase recovery repairs it without
+  // letting the stale value commit, but only for renders that reach commit:
+  // under sustained urgent re-renders (eg: external-store subscribers like
+  // react-redux reacting to the committed value), it can be dropped with
+  // each discarded render and re-arm indefinitely, leaving the committed
+  // state stale for as long as the interruptions last. Re-issuing the update
+  // from an effect makes it a queued update, which survives discarded
+  // renders by design and fires at most once per commit.
+  useEffect(() => {
+    if (internalState !== stateRef.current) {
+      setInternalState(stateRef.current)
+    }
+  })
 
   // Sync all hooks together & with external URL changes
   useEffect(() => {
