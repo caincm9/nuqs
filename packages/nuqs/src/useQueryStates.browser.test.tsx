@@ -1,12 +1,16 @@
 import React, {
+  act,
   createElement,
+  Suspense,
   useEffect,
   useState,
   type ReactNode
 } from 'react'
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { render, renderHook } from 'vitest-browser-react'
 import { page, userEvent } from 'vitest/browser'
+import { historyUpdateMarker } from './adapters/lib/patch-history'
+import { createReactRouterBasedAdapter } from './adapters/lib/react-router'
 import {
   NullDetector,
   useFakeLoadingState
@@ -1621,5 +1625,78 @@ describe('useQueryStates: edge cases & repros', () => {
     await expect
       .element(page.getByTestId('null-detector'))
       .toHaveTextContent('pass')
+  })
+})
+
+describe('useQueryStates: post-commit recovery', () => {
+  const { NuqsAdapter, useOptimisticSearchParams } =
+    createReactRouterBasedAdapter({
+      adapter: 'test-recovery',
+      useNavigate: () => () => {},
+      useSearchParams: (initial): [URLSearchParams, {}] => [initial, {}]
+    })
+
+  const originalUrl = location.href
+
+  afterEach(() => {
+    history.replaceState(null, historyUpdateMarker, originalUrl)
+  })
+
+  function Value() {
+    const [value] = useQueryState('test', parseAsString)
+    return <div data-testid="value">{String(value)}</div>
+  }
+
+  function SuspendOnIncomingParams({ hold }: { hold: Promise<never> }) {
+    const searchParams = useOptimisticSearchParams()
+    if (searchParams.get('test') === 'incoming') {
+      throw hold
+    }
+    return null
+  }
+
+  function App({ hold }: { hold: Promise<never> }) {
+    const [pokes, poke] = useState(0)
+    return (
+      <NuqsAdapter>
+        <button onClick={() => poke(c => c + 1)}>Poke ({pokes})</button>
+        <Value />
+        <Suspense fallback={null}>
+          <SuspendOnIncomingParams hold={hold} />
+        </Suspense>
+      </NuqsAdapter>
+    )
+  }
+
+  // Without the effect backstop the value stays 'old' forever: the
+  // render-phase recovery is gated off by the pathname change and no
+  // other code path corrects the divergence.
+  it('committed value converges after an external navigation discards the adoption render', async () => {
+    const hold = new Promise<never>(() => {})
+    history.replaceState(null, historyUpdateMarker, '/page?test=old')
+    const user = userEvent.setup()
+
+    render(<App hold={hold} />)
+    await expect.element(page.getByTestId('value')).toHaveTextContent('old')
+
+    await act(async () => {
+      history.pushState(null, '', '/page?test=incoming')
+      await new Promise(resolve => setTimeout(resolve, 100))
+    })
+    await expect.element(page.getByTestId('value')).toHaveTextContent('old')
+
+    await act(async () => {
+      history.pushState(null, '', '/elsewhere?test=incoming')
+    })
+
+    await user.click(page.getByRole('button', { name: /Poke/ }))
+    await expect
+      .element(page.getByTestId('value'), { timeout: 2000 })
+      .toHaveTextContent('incoming')
+
+    await user.click(page.getByRole('button', { name: /Poke/ }))
+    await expect
+      .element(page.getByTestId('value'), { timeout: 2000 })
+      .toHaveTextContent('incoming')
   })
 })
